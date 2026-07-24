@@ -457,6 +457,50 @@ function atsLink(
   }
 }
 
+// Project links on a single line — "Live: … · GitHub: …" — where each segment
+// is individually clickable. Falls back to one line per link if the combined
+// line would overflow the content width.
+function atsProjectLinks(ctx: TextCtx, link: string, github: string): void {
+  const segs: Array<{ text: string; url: string }> = [];
+  if (link.trim())
+    segs.push({ text: `Live: ${linkLabel(link)}`, url: normalizeUrl(link) });
+  if (github.trim())
+    segs.push({
+      text: `GitHub: ${linkLabel(github)}`,
+      url: normalizeUrl(github),
+    });
+  if (segs.length === 0) return;
+
+  const size = 9.5;
+  const lineH = size * 0.3528 * 1.25;
+  const glyphMm = size * 0.3528;
+  ctx.doc.setFont("helvetica", "normal");
+  ctx.doc.setFontSize(size);
+  ctx.doc.setTextColor(70, 70, 70);
+
+  const sep = "   ·   ";
+  const fullText = segs.map((s) => s.text).join(sep);
+
+  if (ctx.doc.getTextWidth(fullText) > CONTENT_WIDTH_MM) {
+    // Too wide for one line — render one clickable link per line.
+    for (const s of segs) atsLink(ctx, s.text, s.url, { size, color: [70, 70, 70] });
+    return;
+  }
+
+  ensureSpace(ctx, lineH);
+  ctx.doc.text(fullText, MARGIN_MM, ctx.y);
+  const sepW = ctx.doc.getTextWidth(sep);
+  const boxTop = ctx.y - glyphMm * 0.9;
+  const boxHeight = glyphMm * 1.25;
+  let x = MARGIN_MM;
+  segs.forEach((s, i) => {
+    const w = ctx.doc.getTextWidth(s.text);
+    ctx.doc.link(x, boxTop + boxHeight, w, -boxHeight, { url: s.url });
+    x += w + (i < segs.length - 1 ? sepW : 0);
+  });
+  ctx.y += lineH;
+}
+
 export async function downloadCVAsAtsPdf(
   cv: CV,
   lang: Locale,
@@ -579,18 +623,7 @@ export async function downloadCVAsAtsPdf(
         atsSectionHeading(ctx, tr("tpl.section.projects"));
         for (const pr of cv.projects) {
           if (pr.name) atsBody(ctx, pr.name, { size: 10.5, style: "bold" });
-          if (pr.link.trim())
-            atsLink(ctx, `Live: ${linkLabel(pr.link)}`, normalizeUrl(pr.link), {
-              size: 9.5,
-              color: [30, 64, 175],
-            });
-          if (pr.github && pr.github.trim())
-            atsLink(
-              ctx,
-              `GitHub: ${linkLabel(pr.github)}`,
-              normalizeUrl(pr.github),
-              { size: 9.5, color: [30, 64, 175] },
-            );
+          atsProjectLinks(ctx, pr.link, pr.github ?? "");
           if (pr.description)
             atsBody(ctx, pr.description, { size: 9.5, color: [60, 60, 60] });
           ctx.y += 2.5;
