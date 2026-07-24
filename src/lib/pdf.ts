@@ -427,18 +427,32 @@ function atsBulletLine(ctx: TextCtx, text: string): void {
   });
 }
 
-// Renders `text` as a clickable link instead of dumping a raw (often long) URL
-// as visible text — keeps the credential reachable without an ugly URL blob.
-function atsLink(ctx: TextCtx, text: string, url: string): void {
-  const size = 10;
+// Renders `text` as a real clickable link (a PDF link annotation) instead of
+// plain text, so it works in every viewer — not only ones that guess URLs.
+function atsLink(
+  ctx: TextCtx,
+  text: string,
+  url: string,
+  opts: { size?: number; color?: [number, number, number] } = {},
+): void {
+  const size = opts.size ?? 10;
   const lineH = size * 0.3528 * 1.25;
+  const glyphMm = size * 0.3528;
   ctx.doc.setFont("helvetica", "normal");
   ctx.doc.setFontSize(size);
-  ctx.doc.setTextColor(30, 30, 30);
+  const [r, g, b] = opts.color ?? [30, 30, 30];
+  ctx.doc.setTextColor(r, g, b);
   const lines = ctx.doc.splitTextToSize(text, CONTENT_WIDTH_MM) as string[];
   for (const ln of lines) {
     ensureSpace(ctx, lineH);
-    ctx.doc.textWithLink(ln, MARGIN_MM, ctx.y, { url });
+    ctx.doc.text(ln, MARGIN_MM, ctx.y);
+    const width = ctx.doc.getTextWidth(ln);
+    // jsPDF's link() emits an inverted Rect (lly > ury) that strict viewers
+    // (e.g. macOS Preview) ignore. Passing the bottom edge with a negative
+    // height flips it back to a spec-ordered rectangle over the glyph line.
+    const boxTop = ctx.y - glyphMm * 0.9;
+    const boxHeight = glyphMm * 1.25;
+    ctx.doc.link(MARGIN_MM, boxTop + boxHeight, width, -boxHeight, { url });
     ctx.y += lineH;
   }
 }
@@ -565,13 +579,18 @@ export async function downloadCVAsAtsPdf(
         atsSectionHeading(ctx, tr("tpl.section.projects"));
         for (const pr of cv.projects) {
           if (pr.name) atsBody(ctx, pr.name, { size: 10.5, style: "bold" });
-          const links = [
-            pr.link ? `Live: ${linkLabel(pr.link)}` : "",
-            pr.github ? `GitHub: ${linkLabel(pr.github)}` : "",
-          ]
-            .filter(Boolean)
-            .join("   ·   ");
-          if (links) atsBody(ctx, links, { size: 9.5, color: [70, 70, 70] });
+          if (pr.link.trim())
+            atsLink(ctx, `Live: ${linkLabel(pr.link)}`, normalizeUrl(pr.link), {
+              size: 9.5,
+              color: [30, 64, 175],
+            });
+          if (pr.github && pr.github.trim())
+            atsLink(
+              ctx,
+              `GitHub: ${linkLabel(pr.github)}`,
+              normalizeUrl(pr.github),
+              { size: 9.5, color: [30, 64, 175] },
+            );
           if (pr.description)
             atsBody(ctx, pr.description, { size: 9.5, color: [60, 60, 60] });
           ctx.y += 2.5;
