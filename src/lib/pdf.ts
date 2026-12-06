@@ -5,6 +5,8 @@ import html2canvas from "html2canvas-pro";
 import { trackAnalyticsEvent } from "./analytics-client";
 import type { CV } from "./cv-types";
 import { translate, type Locale } from "./i18n";
+import { buildLetterModel } from "./letter";
+import { sanitizeFileName } from "./utils";
 import {
   dateRange,
   linkLabel,
@@ -22,15 +24,6 @@ const A4_WIDTH_MM = 210;
 const A4_HEIGHT_MM = 297;
 const A4_WIDTH_PX = 794;
 const A4_HEIGHT_PX = 1123;
-
-function sanitizeFileName(name: string): string {
-  const cleaned = name
-    .normalize("NFKD")
-    .replace(/[^\p{L}\p{N}\s_.-]/gu, "")
-    .replace(/\s+/g, "_")
-    .trim();
-  return cleaned || "cv";
-}
 
 export async function downloadCVAsPdf(
   element: HTMLElement,
@@ -224,9 +217,14 @@ function ensureSpace(ctx: TextCtx, needed: number): void {
 }
 
 // ---------------------------------------------------------------------------
-// Cover letter (sollicitatiebrief) — text-based PDF, single A4, standard
-// Dutch business-letter layout.
+// Cover letter (sollicitatiebrief) — text-based PDF in the standard business
+// letter layout (see lib/letter.ts), with the signature image when present.
 // ---------------------------------------------------------------------------
+
+const LETTER_MARGIN_MM = 25;
+const LETTER_WIDTH_MM = A4_WIDTH_MM - LETTER_MARGIN_MM * 2;
+const LETTER_BOTTOM_MM = A4_HEIGHT_MM - LETTER_MARGIN_MM;
+const LETTER_LINE_MM = 5.4;
 
 export async function downloadCoverLetterAsPdf(
   cv: CV,
@@ -234,8 +232,13 @@ export async function downloadCoverLetterAsPdf(
   options: { fileName?: string } = {},
 ): Promise<void> {
   const { fileName = "Brief" } = options;
-  const letter = cv.coverLetter;
-  if (!letter) return;
+  if (!cv.coverLetter) return;
+  buildCoverLetterPdf(cv, lang).save(`${sanitizeFileName(fileName)}.pdf`);
+  void trackAnalyticsEvent("download");
+}
+
+export function buildCoverLetterPdf(cv: CV, lang: Locale): jsPDF {
+  const m = buildLetterModel(cv, lang);
 
   const doc = new jsPDF({
     orientation: "portrait",
@@ -243,123 +246,116 @@ export async function downloadCoverLetterAsPdf(
     format: "a4",
     compress: true,
   });
-  const ctx: TextCtx = { doc, y: MARGIN_MM };
+  let y = LETTER_MARGIN_MM + 4;
+  const x = LETTER_MARGIN_MM;
 
-  doc.setFont("times", "normal");
-  doc.setTextColor(20, 20, 20);
-
-  // Sender block — top right
-  const sender = [
-    cv.personal.fullName,
-    cv.personal.location,
-    cv.personal.phone,
-    cv.personal.email,
-  ].filter(Boolean);
-  if (sender.length > 0) {
-    doc.setFontSize(10);
-    for (const line of sender) {
-      const w = doc.getTextWidth(line);
-      doc.text(line, A4_WIDTH_MM - MARGIN_MM - w, ctx.y);
-      ctx.y += 4.5;
+  const need = (h: number) => {
+    if (y + h > LETTER_BOTTOM_MM) {
+      doc.addPage();
+      y = LETTER_MARGIN_MM + 4;
     }
-    ctx.y += 6;
-  }
-
-  // Recipient block
-  doc.setFontSize(11);
-  const recipientLines = [
-    letter.recipientCompany,
-    letter.recipientName ? `T.a.v. ${letter.recipientName}` : "",
-    letter.recipientAddress,
-    letter.recipientCity,
-  ].filter(Boolean);
-  for (const line of recipientLines) {
-    ensureSpace(ctx, 5);
-    doc.text(line, MARGIN_MM, ctx.y);
-    ctx.y += 5;
-  }
-  if (recipientLines.length > 0) ctx.y += 4;
-
-  // Date / place
-  if (letter.date) {
-    ensureSpace(ctx, 5);
-    doc.text(letter.date, MARGIN_MM, ctx.y);
-    ctx.y += 7;
-  }
-
-  // Subject
-  if (letter.subject) {
-    ensureSpace(ctx, 5);
-    doc.setFont("times", "bold");
-    const subjLabel = "Betreft:";
-    doc.text(subjLabel, MARGIN_MM, ctx.y);
-    const labelW = doc.getTextWidth(subjLabel) + 1.5;
-    doc.setFont("times", "normal");
-    const subjText = letter.vacancyRef
-      ? `${letter.subject} (${letter.vacancyRef})`
-      : letter.subject;
-    const subjLines = doc.splitTextToSize(
-      subjText,
-      CONTENT_WIDTH_MM - labelW,
-    ) as string[];
-    doc.text(subjLines[0] ?? "", MARGIN_MM + labelW, ctx.y);
-    ctx.y += 5;
-    for (let i = 1; i < subjLines.length; i++) {
-      ensureSpace(ctx, 5);
-      doc.text(subjLines[i], MARGIN_MM + labelW, ctx.y);
-      ctx.y += 5;
-    }
-    ctx.y += 3;
-  }
-
-  // Salutation
-  const salutation = letter.recipientName
-    ? `${translate(lang, "letter.salutation")} ${letter.recipientName},`
-    : `${translate(lang, "letter.salutation")} heer/mevrouw,`;
-  ensureSpace(ctx, 5);
-  doc.text(salutation, MARGIN_MM, ctx.y);
-  ctx.y += 7;
-
-  const paragraph = (text: string) => {
-    if (!text) return;
-    const blocks = text.split("\n");
-    for (const block of blocks) {
-      if (!block.trim()) {
-        ctx.y += 3;
-        continue;
+  };
+  const style = (
+    size: number,
+    weight: "normal" | "bold" = "normal",
+    color: [number, number, number] = [26, 26, 26],
+  ) => {
+    doc.setFont("times", weight);
+    doc.setFontSize(size);
+    doc.setTextColor(...color);
+  };
+  const lines = (items: string[], gapAfter: number) => {
+    for (const line of items) {
+      for (const ln of doc.splitTextToSize(line, LETTER_WIDTH_MM) as string[]) {
+        need(LETTER_LINE_MM);
+        doc.text(ln, x, y);
+        y += LETTER_LINE_MM;
       }
-      const lines = doc.splitTextToSize(block, CONTENT_WIDTH_MM) as string[];
-      for (const ln of lines) {
-        ensureSpace(ctx, 5);
-        doc.text(ln, MARGIN_MM, ctx.y);
-        ctx.y += 5;
-      }
-      ctx.y += 2.5;
     }
-    ctx.y += 2;
+    if (items.length > 0) y += gapAfter;
   };
 
-  paragraph(letter.opening);
-  paragraph(letter.body);
-  paragraph(letter.closing);
+  // Sender
+  if (m.senderName) {
+    style(13.5, "bold");
+    doc.text(m.senderName, x, y);
+    y += 6;
+  }
+  style(10.5, "normal", [58, 58, 58]);
+  for (const line of m.senderLines) {
+    doc.text(line, x, y);
+    y += 4.8;
+  }
+  if (m.senderName || m.senderLines.length > 0) y += 7;
 
-  // Sign-off
-  ensureSpace(ctx, 25);
-  ctx.y += 4;
-  doc.text(translate(lang, "letter.signoff"), MARGIN_MM, ctx.y);
-  ctx.y += 20;
-  doc.setFont("times", "bold");
-  doc.text(cv.personal.fullName || "—", MARGIN_MM, ctx.y);
-  ctx.y += 5;
-  if (cv.personal.title) {
-    doc.setFont("times", "normal");
-    doc.setFontSize(10);
-    doc.setTextColor(80, 80, 80);
-    doc.text(cv.personal.title, MARGIN_MM, ctx.y);
+  style(11);
+  const recipient = () => lines(m.recipientLines, 6);
+  const date = () => lines(m.date ? [m.date] : [], 6);
+  if (m.dateFirst) {
+    date();
+    recipient();
+  } else {
+    recipient();
+    date();
   }
 
-  doc.save(`${sanitizeFileName(fileName)}.pdf`);
-  void trackAnalyticsEvent("download");
+  // Subject ("Betreft:" in bold, wrapped text hanging after the label)
+  if (m.subject) {
+    style(11, "bold");
+    doc.text(m.subjectLabel, x, y);
+    const labelW = doc.getTextWidth(m.subjectLabel) + 1.6;
+    style(11);
+    const subj = doc.splitTextToSize(
+      m.subject,
+      LETTER_WIDTH_MM - labelW,
+    ) as string[];
+    subj.forEach((ln, i) => {
+      if (i > 0) need(LETTER_LINE_MM);
+      doc.text(ln, x + labelW, y);
+      y += LETTER_LINE_MM;
+    });
+    y += 5;
+  }
+
+  style(11);
+  lines([m.salutation], 3.5);
+
+  for (const para of m.paragraphs) {
+    lines(para.split("\n"), 3.5);
+  }
+
+  // Closing, signature, name — kept together on one page.
+  const SIG_BOX_MM = 18;
+  need(LETTER_LINE_MM * 2 + SIG_BOX_MM + 4);
+  y += 1;
+  doc.text(m.signoff, x, y);
+  y += 2;
+  if (m.signature) {
+    try {
+      const props = doc.getImageProperties(m.signature);
+      const maxW = 62;
+      const maxH = SIG_BOX_MM - 2;
+      const k = Math.min(maxW / props.width, maxH / props.height);
+      const w = props.width * k;
+      const h = props.height * k;
+      doc.addImage(m.signature, "PNG", x, y + (SIG_BOX_MM - h) / 2, w, h);
+    } catch (err) {
+      console.error("Signature could not be embedded", err);
+    }
+  }
+  y += SIG_BOX_MM + 4;
+  if (m.signerName) {
+    style(11, "bold");
+    doc.text(m.signerName, x, y);
+    y += LETTER_LINE_MM;
+  }
+
+  y += 8;
+  need(LETTER_LINE_MM);
+  style(9.5, "normal", [100, 100, 100]);
+  doc.text(m.attachment, x, y);
+
+  return doc;
 }
 
 // ---------------------------------------------------------------------------
