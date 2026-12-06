@@ -8,6 +8,8 @@ import { translate, type Locale } from "./i18n";
 import { buildLetterModel } from "./letter";
 import { sanitizeFileName } from "./utils";
 import {
+  contactHref,
+  contactItems,
   dateRange,
   linkLabel,
   normalizeUrl,
@@ -53,7 +55,15 @@ export async function downloadCVAsPdf(
   // internal page break so multi-page PDFs don't jam content against the page
   // edges. Both the image slices and the link annotations below share this same
   // page layout, so clickable regions stay aligned across pages.
-  const bands = computePageBands(canvas.height / scale);
+  // Measured on the live element (same layout html2canvas just captured), so
+  // page breaks land between lines instead of slicing through them.
+  let spans: Span[] = [];
+  try {
+    spans = measureUnbreakable(element);
+  } catch (err) {
+    console.error("PDF page-break measuring failed", err);
+  }
+  const bands = computePageBands(canvas.height / scale, spans);
   const MM_PER_PX_Y = A4_HEIGHT_MM / A4_HEIGHT_PX;
 
   for (let i = 0; i < bands.length; i++) {
@@ -126,7 +136,81 @@ interface PageBand {
   destTopMm: number;
 }
 
-function computePageBands(contentHeightCss: number): PageBand[] {
+// A vertical range (CSS px from the page top) that a page break must not cut.
+type Span = [top: number, bottom: number];
+
+// Collects what must stay whole on one page: every rendered line of text,
+// images/icons, small boxed elements (chips, badges, underlined headings), and
+// each section heading together with the first line that follows it — so a
+// heading is never left alone at the bottom of a page.
+function measureUnbreakable(element: HTMLElement): Span[] {
+  const origin = element.getBoundingClientRect().top;
+  const spans: Span[] = [];
+  const lines: DOMRect[] = [];
+  const add = (r: DOMRect) => {
+    if (r.width > 0 && r.height > 0)
+      spans.push([r.top - origin, r.bottom - origin]);
+  };
+
+  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+  const range = document.createRange();
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    if (!n.textContent?.trim()) continue;
+    range.selectNodeContents(n);
+    for (const r of Array.from(range.getClientRects())) {
+      add(r);
+      lines.push(r);
+    }
+  }
+
+  element.querySelectorAll("img, svg").forEach((el) =>
+    add(el.getBoundingClientRect()),
+  );
+  element.querySelectorAll<HTMLElement>("*").forEach((el) => {
+    const r = el.getBoundingClientRect();
+    // Large panels (sidebars, header bands) may be split; small boxes not.
+    if (r.height > 64) return;
+    const cs = getComputedStyle(el);
+    const boxed =
+      cs.backgroundColor !== "rgba(0, 0, 0, 0)" ||
+      parseFloat(cs.borderTopWidth) > 0 ||
+      parseFloat(cs.borderBottomWidth) > 0;
+    if (boxed) add(r);
+  });
+
+  // Every template renders its section titles as <h2>.
+  element.querySelectorAll("h2").forEach((h) => {
+    const hr = h.getBoundingClientRect();
+    let next: DOMRect | null = null;
+    for (const l of lines) {
+      const below = l.top >= hr.bottom - 1;
+      const sameColumn = l.left < hr.right && l.right > hr.left;
+      if (below && sameColumn && (!next || l.top < next.top)) next = l;
+    }
+    spans.push([hr.top - origin, (next ?? hr).bottom - origin]);
+  });
+
+  return spans;
+}
+
+// The lowest break at or above `ideal` (but not above `floor`) that cuts no
+// span. Falls back to `ideal` when the content offers no gap, e.g. one
+// enormous element.
+function safeBreak(ideal: number, floor: number, spans: Span[]): number {
+  const cuts = (y: number) => spans.some(([t, b]) => t < y - 0.5 && b > y + 0.5);
+  if (!cuts(ideal)) return ideal;
+  const candidates = spans
+    .map(([, b]) => b + 1)
+    .filter((y) => y <= ideal && y >= floor)
+    .sort((a, b) => b - a);
+  for (const y of candidates) if (!cuts(y)) return y;
+  return ideal;
+}
+
+function computePageBands(
+  contentHeightCss: number,
+  spans: Span[] = [],
+): PageBand[] {
   const MM_PER_PX_Y = A4_HEIGHT_MM / A4_HEIGHT_PX;
   const bands: PageBand[] = [];
   let srcTop = 0;
@@ -142,7 +226,10 @@ function computePageBands(contentHeightCss: number): PageBand[] {
       srcH = remaining;
       isLast = true;
     } else {
-      srcH = Math.max(maxWithBottom, 1);
+      const ideal = srcTop + Math.max(maxWithBottom, 1);
+      // Never give up more than ~45% of a page to find a clean break.
+      const floor = srcTop + maxWithBottom * 0.55;
+      srcH = safeBreak(ideal, floor, spans) - srcTop;
       isLast = false;
     }
     bands.push({ srcTop, srcH, destTopMm: topMargin * MM_PER_PX_Y });
@@ -497,6 +584,59 @@ function atsProjectLinks(ctx: TextCtx, link: string, github: string): void {
   ctx.y += lineH;
 }
 
+// Contact details on one line ("a   |   b   |   c"), wrapping between items
+// when needed. Email, website, LinkedIn and GitHub are clickable.
+function atsContactLine(
+  ctx: TextCtx,
+  items: Array<{ text: string; url: string }>,
+): void {
+  if (items.length === 0) return;
+  const size = 9.5;
+  const lineH = size * 0.3528 * 1.25;
+  const glyphMm = size * 0.3528;
+  const sep = "   |   ";
+  ctx.doc.setFont("helvetica", "normal");
+  ctx.doc.setFontSize(size);
+  ctx.doc.setTextColor(55, 55, 55);
+  const sepW = ctx.doc.getTextWidth(sep);
+
+  // Greedy wrap: items stay whole; a new line starts when the next one won't fit.
+  const lines: Array<typeof items> = [[]];
+  let width = 0;
+  for (const it of items) {
+    const w = ctx.doc.getTextWidth(it.text);
+    const line = lines[lines.length - 1];
+    if (line.length > 0 && width + sepW + w > CONTENT_WIDTH_MM) {
+      lines.push([it]);
+      width = w;
+    } else {
+      width += (line.length > 0 ? sepW : 0) + w;
+      line.push(it);
+    }
+  }
+
+  for (const line of lines) {
+    ensureSpace(ctx, lineH);
+    let x = MARGIN_MM;
+    line.forEach((it, i) => {
+      if (i > 0) {
+        ctx.doc.text(sep, x, ctx.y);
+        x += sepW;
+      }
+      ctx.doc.text(it.text, x, ctx.y);
+      const w = ctx.doc.getTextWidth(it.text);
+      if (it.url) {
+        // Same spec-ordered rectangle trick as atsLink().
+        const boxTop = ctx.y - glyphMm * 0.9;
+        const boxHeight = glyphMm * 1.25;
+        ctx.doc.link(x, boxTop + boxHeight, w, -boxHeight, { url: it.url });
+      }
+      x += w;
+    });
+    ctx.y += lineH;
+  }
+}
+
 export async function downloadCVAsAtsPdf(
   cv: CV,
   lang: Locale,
@@ -521,16 +661,13 @@ export async function downloadCVAsAtsPdf(
 
   if (p.title) atsBody(ctx, p.title, { size: 11.5, color: [70, 70, 70] });
 
-  const contact = [
-    p.email,
-    p.phone,
-    p.location,
-    p.website,
-    p.linkedin,
-    p.github,
-  ].filter(Boolean) as string[];
-  if (contact.length > 0)
-    atsBody(ctx, contact.join("   |   "), { size: 9.5, color: [55, 55, 55] });
+  atsContactLine(
+    ctx,
+    contactItems(cv, lang).map((c) => ({
+      text: c.value,
+      url: contactHref(c.kind, c.value),
+    })),
+  );
 
   const detailPairs: Array<[string | undefined, string]> = [
     [p.dateOfBirth, "personal.dateOfBirth"],
